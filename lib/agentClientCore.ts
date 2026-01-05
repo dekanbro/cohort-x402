@@ -54,7 +54,7 @@ export async function runAgentClient() {
     transport: http(nodeProcess.env.NEXT_PUBLIC_RPC_URL || 'https://mainnet.base.org'),
   });
 
-  const amountDecimal = paymentReq.amount as string | undefined;
+  const amountDecimal = (paymentReq.amountDecimal || paymentReq.amount) as string | undefined;
   if (!amountDecimal) {
     console.error('paymentRequirements.amount is missing; cannot construct on-chain payment');
     return;
