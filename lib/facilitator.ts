@@ -8,13 +8,16 @@ type VerifyResult = {
 
 function delay(ms: number) { return new Promise(res => setTimeout(res, ms)); }
 
-async function postJsonWithTimeout(url: string, body: any, timeout = 5000): Promise<Response> {
+async function postJsonWithTimeout(url: string, body: any, timeout = 5000, apiKey?: string): Promise<Response> {
   const controller = new AbortController();
   const id = setTimeout(() => controller.abort(), timeout);
   try {
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(apiKey ? { 'X-API-Key': apiKey } : {}),
+      },
       body: JSON.stringify(body),
       signal: controller.signal
     });
@@ -30,6 +33,7 @@ export async function verifyPayment(proofOrTx: any, opts?: { facilitatorUrl?: st
   const network = opts?.network || X402_NETWORK;
   const timeout = opts?.timeout ?? 5000;
   const retries = opts?.retries ?? 2;
+  const apiKey = process.env.X402_FACILITATOR_API_KEY || process.env.NEXT_PUBLIC_X402_FACILITATOR_API_KEY;
 
   // Corbits-style payload: always send x402Version + paymentPayload/paymentHeader + paymentRequirements
   let payload: any;
@@ -52,12 +56,20 @@ export async function verifyPayment(proofOrTx: any, opts?: { facilitatorUrl?: st
     }
   } else {
     // If caller provided an object, assume it's already the payment payload
-    const { paymentRequirements, ...paymentPayload } = proofOrTx || {};
-    payload = {
-      x402Version: 1,
-      paymentPayload,
-      paymentRequirements,
-    };
+    if (proofOrTx?.paymentPayload && proofOrTx?.paymentRequirements) {
+      payload = {
+        x402Version: proofOrTx.x402Version || 1,
+        paymentPayload: proofOrTx.paymentPayload,
+        paymentRequirements: proofOrTx.paymentRequirements,
+      };
+    } else {
+      const { paymentRequirements, ...paymentPayload } = proofOrTx || {};
+      payload = {
+        x402Version: 1,
+        paymentPayload,
+        paymentRequirements,
+      };
+    }
   }
 
   let lastError: any = null;
@@ -75,7 +87,7 @@ export async function verifyPayment(proofOrTx: any, opts?: { facilitatorUrl?: st
       for (const url of candidates) {
         try {
           console.debug(`[facilitator] trying verify URL: ${url}`);
-          res = await postJsonWithTimeout(url, payload, timeout);
+          res = await postJsonWithTimeout(url, payload, timeout, apiKey);
           // if we got a response, break and handle below
           console.debug(`[facilitator] got response from: ${url} (status ${res.status})`);
           break;
@@ -110,12 +122,16 @@ export async function settlePayment(info: any, opts?: { facilitatorUrl?: string,
   const facilitator = opts?.facilitatorUrl || process.env.NEXT_PUBLIC_X402_FACILITATOR_URL || process.env.X402_FACILITATOR_URL || DEFAULT_FACILITATOR;
   const network = opts?.network || X402_NETWORK;
   const timeout = opts?.timeout ?? 5000;
-  // For hosted OpenX402, expect verification result with transactionId; fall back to txHash/proof for others
-  const payload = (info && info.transactionId)
-    ? { transactionId: info.transactionId, network }
-    : (info && info.txHash)
-      ? { txHash: info.txHash, network }
-      : { proof: info, network };
+  const apiKey = process.env.X402_FACILITATOR_API_KEY || process.env.NEXT_PUBLIC_X402_FACILITATOR_API_KEY;
+  // If this already looks like a full x402 payment object, forward it directly.
+  const payload = (info && info.paymentPayload && info.paymentRequirements)
+    ? { x402Version: info.x402Version || 1, paymentPayload: info.paymentPayload, paymentRequirements: info.paymentRequirements }
+    // For hosted OpenX402, expect verification result with transactionId; fall back to txHash/proof for others
+    : (info && info.transactionId)
+      ? { transactionId: info.transactionId, network }
+      : (info && info.txHash)
+        ? { txHash: info.txHash, network }
+        : { proof: info, network };
   try {
     const fac = facilitator.replace(/\/+$/, '');
     const net = String(network || '').replace(/^\/+|\/+$/g, '');
@@ -126,7 +142,7 @@ export async function settlePayment(info: any, opts?: { facilitatorUrl?: string,
     for (const url of candidates) {
       try {
         console.debug(`[facilitator] trying settle URL: ${url}`);
-        const res = await postJsonWithTimeout(url, payload, timeout);
+        const res = await postJsonWithTimeout(url, payload, timeout, apiKey);
         console.debug(`[facilitator] settle response from ${url}: ${res.status}`);
         if (!res.ok) {
           const text = await res.text().catch(() => '');

@@ -60,7 +60,8 @@ export default function SecretPage() {
       }
       if (res.status === 402) {
         const body = await res.json();
-        const pr = body.paymentRequirements || body;
+        let pr = body.paymentRequirements || body;
+        if (pr?.paymentRequirements) pr = pr.paymentRequirements;
         // prefer server-provided tokenAddress, fallback to public env var at runtime
         try {
           const fallback = (process?.env as any)?.NEXT_PUBLIC_USDC_BASE_ADDRESS || (window as any)?.NEXT_PUBLIC_USDC_BASE_ADDRESS;
@@ -68,6 +69,8 @@ export default function SecretPage() {
         } catch (e) {
           // ignore in non-browser env
         }
+        if (!pr.tokenAddress && pr.asset) pr.tokenAddress = pr.asset;
+        if (!pr.recipient && pr.payTo) pr.recipient = pr.payTo;
         // Store raw paymentRequirements object for use in the payment payload
         setPaymentReq(pr);
         // paymentRequirements received
@@ -115,15 +118,29 @@ export default function SecretPage() {
         const validAfter = nowSec;
         const validBefore = nowSec + 3600; // 1 hour window
 
-        const amountDecimal = paymentReq.amount || paymentReq.price || '0.0001';
+        const amountRaw = paymentReq.amount;
+        const amountDecimal = paymentReq.amountDecimal || paymentReq.amount || paymentReq.price || '0.0001';
         const decimals = 6; // USDC on Base has 6 decimals
-        const value = parseUnits(amountDecimal, decimals).toString();
+        const value = amountRaw ? String(amountRaw) : parseUnits(amountDecimal, decimals).toString();
+
+        const extra = paymentReq.extra || {};
+        const chainIdValue = String(paymentReq.network || '').startsWith('eip155:')
+          ? Number(String(paymentReq.network || '').split(':')[1] || 8453)
+          : 8453;
+
+        const tokenAddress = (paymentReq.tokenAddress || paymentReq.asset) as `0x${string}` | undefined;
+        const payTo = (paymentReq.recipient || paymentReq.payTo) as `0x${string}` | undefined;
+        if (!tokenAddress || !payTo) {
+          setErrorMsg('Payment requirements are missing token or recipient address.');
+          setStatus('idle');
+          return;
+        }
 
         const domain = {
-          name: 'USD Coin',
-          version: '2',
-          chainId: 8453,
-          verifyingContract: paymentReq.tokenAddress,
+          name: extra.name || 'USD Coin',
+          version: extra.version || '2',
+          chainId: chainIdValue,
+          verifyingContract: tokenAddress,
         };
 
         const types = {
@@ -143,9 +160,19 @@ export default function SecretPage() {
           .join('');
         const nonce = `0x${nonceHex}`;
 
+        let fromAddress = address;
+        try {
+          const accounts = await (window as any).ethereum.request({ method: 'eth_accounts' });
+          if (accounts && accounts.length > 0) {
+            fromAddress = accounts[0];
+          }
+        } catch (e) {
+          // ignore and fall back to wagmi address
+        }
+
         const message = {
-          from: address,
-          to: paymentReq.recipient,
+          from: fromAddress,
+          to: payTo,
           value,
           validAfter: BigInt(validAfter).toString(),
           validBefore: BigInt(validBefore).toString(),
@@ -169,11 +196,12 @@ export default function SecretPage() {
 
         const signature = await (window as any).ethereum.request({
           method: 'eth_signTypedData_v4',
-          params: [address, JSON.stringify(typedData)],
+          params: [fromAddress, JSON.stringify(typedData)],
         });
 
+        const x402Version = paymentReq?.x402Version || (String(paymentReq.network || '').startsWith('eip155:') ? 2 : 1);
         const payment = {
-          x402Version: 1,
+          x402Version,
           paymentPayload: {
             scheme: 'exact',
             network: paymentReq.network || 'base',
@@ -190,7 +218,9 @@ export default function SecretPage() {
       }
       // If the payment requires Base, proactively ask the wallet to switch first.
       try {
-        if (paymentReq.network && String(paymentReq.network).toLowerCase().includes('base')) {
+      if (paymentReq.network) {
+        const net = String(paymentReq.network).toLowerCase();
+        if (net.includes('base') || net === 'eip155:8453' || net.endsWith(':8453')) {
           // payment requires Base — requesting wallet switch before checks
           const forced = await switchToBase();
           if (!forced) {
@@ -199,6 +229,7 @@ export default function SecretPage() {
             return;
           }
         }
+      }
       } catch (e: any) {
         // pre-check switchToBase threw
       }
@@ -227,17 +258,26 @@ export default function SecretPage() {
           return;
         }
       }
-      const recipient = paymentReq.recipient as `0x${string}`;
-      const amountDecimal = paymentReq.amount || paymentReq.price || '0.0001';
-      const tokenAddress = (paymentReq.tokenAddress || (process?.env as any)?.NEXT_PUBLIC_USDC_BASE_ADDRESS || '0x0000000000000000000000000000000000000000') as `0x${string}`;
+      const recipient = (paymentReq.recipient || paymentReq.payTo) as `0x${string}`;
+      const amountDecimal = paymentReq.amountDecimal || paymentReq.amount || paymentReq.price || '0.0001';
+      const tokenAddress = (paymentReq.tokenAddress || paymentReq.asset || (process?.env as any)?.NEXT_PUBLIC_USDC_BASE_ADDRESS || '0x0000000000000000000000000000000000000000') as `0x${string}`;
       const decimals = 6; // USDC on Base has 6 decimals
       const amount = parseUnits(amountDecimal, decimals);
+      if (!recipient || recipient === '0x0000000000000000000000000000000000000000') {
+        setErrorMsg('Payment requirements are missing a recipient address.');
+        setStatus('idle');
+        return;
+      }
 
       // Final guard: if still not on Base, abort before sending
-      if (paymentReq.network && String(paymentReq.network).toLowerCase().includes('base') && Number(chainId ?? 0) !== 8453) {
+      if (paymentReq.network) {
+        const net = String(paymentReq.network).toLowerCase();
+        const expectsBase = net.includes('base') || net === 'eip155:8453' || net.endsWith(':8453');
+        if (expectsBase && Number(chainId ?? 0) !== 8453) {
         setErrorMsg('Please switch your wallet to Base (chainId 8453) to continue.');
         setStatus('idle');
         return;
+        }
       }
 
       const data = encodeFunctionData({
@@ -257,8 +297,9 @@ export default function SecretPage() {
       });
       // normalize tx hash
       const txHash = typeof tx === 'string' ? tx : (tx && (tx as any).hash) ? (tx as any).hash : String(tx);
+      const x402Version = paymentReq?.x402Version || (String(paymentReq.network || '').startsWith('eip155:') ? 2 : 1);
       const payment = {
-        x402Version: 1,
+        x402Version,
         paymentPayload: {
           scheme: paymentReq.scheme || 'evm-txhash',
           network: paymentReq.network || 'base',
@@ -283,7 +324,8 @@ export default function SecretPage() {
       if (paymentReq && paymentReq.network) {
         const expected = String(paymentReq.network).toLowerCase();
         const chainIdNum = Number(chainId ?? 0);
-        if (expected.includes('base') && chainIdNum !== 8453) {
+        const expectsBase = expected.includes('base') || expected === 'eip155:8453' || expected.endsWith(':8453');
+        if (expectsBase && chainIdNum !== 8453) {
           setNetworkMismatch(`Connected chainId ${chainIdNum} != expected Base (8453)`);
           return false;
         }
@@ -369,7 +411,7 @@ export default function SecretPage() {
           <div>
             <p className="font-semibold">Step 2: Pay with wallet</p>
             <p className="text-sm text-muted-foreground">
-              Scheme: {paymentReq.scheme || 'evm-txhash'} · Amount: {paymentReq.amount || paymentReq.price || 'unknown'} USDC
+              Scheme: {paymentReq.scheme || 'evm-txhash'} · Amount: {paymentReq.amountDecimal || paymentReq.amount || paymentReq.price || 'unknown'} USDC
             </p>
           </div>
           <p className="text-sm text-muted-foreground">
