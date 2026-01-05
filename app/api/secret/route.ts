@@ -107,12 +107,13 @@ export async function GET(req: Request) {
           return new Response(JSON.stringify({ error: 'Invalid payment', detail: verifyRes?.invalidReason || verifyRes?.reason }), { status: 402, headers: { 'Content-Type': 'application/json' } });
         }
         const settleRes: any = await settleWithFacilitator(parsed);
+        console.debug('[api/secret] external facilitator settle response', settleRes);
         const settled = settleRes?.success ?? settleRes?.isValid ?? true;
         if (!settled) {
           console.warn('[api/secret] external facilitator settle failed', settleRes);
           return new Response(JSON.stringify({ error: 'settlement_failed', detail: settleRes?.errorReason || settleRes?.reason }), { status: 402, headers: { 'Content-Type': 'application/json' } });
         }
-        return new Response(JSON.stringify({ data: 'Super secret message behind x402 paywall' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        return new Response(JSON.stringify({ data: 'Super secret message behind x402 paywall', txHash: settleRes?.transaction || settleRes?.txHash }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
 
       // Local experimental EIP-3009 / exact flow, behind a flag.
